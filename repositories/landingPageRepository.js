@@ -64,21 +64,24 @@ async function resolveActiveLandingPage({
     .map((u) => normalizeUrlParts(u))
     .filter(Boolean);
 
-  // 1. Explicit trackingKey (from body or ?tk= in pageUrl/Referer)
-  const explicitKey =
-    typeof trackingKey === 'string' && trackingKey.trim() !== ''
-      ? trackingKey.trim()
-      : parsedCandidates.find((c) => c.tk)?.tk || '';
+  // 1. Explicit trackingKey (from body or ?tk= in candidate URLs)
+  const candidateKeys = [
+    ...new Set(
+      [
+        typeof trackingKey === 'string' ? trackingKey.trim() : '',
+        ...parsedCandidates.map((c) => c.tk),
+      ].filter(Boolean)
+    ),
+  ];
 
-  if (explicitKey) {
-    const lp = await LandingPage.findOne({ trackingKey: explicitKey });
-    if (!lp) {
-      return { landingPage: null, reason: 'not_found' };
+  for (const key of candidateKeys) {
+    const lp = await LandingPage.findOne({ trackingKey: key });
+    if (lp) {
+      if (lp.status !== 'active') {
+        return { landingPage: null, reason: 'inactive' };
+      }
+      return { landingPage: lp, reason: 'matched_tracking_key' };
     }
-    if (lp.status !== 'active') {
-      return { landingPage: null, reason: 'inactive' };
-    }
-    return { landingPage: lp, reason: 'matched_tracking_key' };
   }
 
   // 2. Explicit landingPageId
@@ -87,13 +90,12 @@ async function resolveActiveLandingPage({
     mongoose.Types.ObjectId.isValid(landingPageId.trim())
   ) {
     const lp = await LandingPage.findById(landingPageId.trim());
-    if (!lp) {
-      return { landingPage: null, reason: 'not_found' };
+    if (lp) {
+      if (lp.status !== 'active') {
+        return { landingPage: null, reason: 'inactive' };
+      }
+      return { landingPage: lp, reason: 'matched_id' };
     }
-    if (lp.status !== 'active') {
-      return { landingPage: null, reason: 'inactive' };
-    }
-    return { landingPage: lp, reason: 'matched_id' };
   }
 
   // 3. Domain / URL matching from pageUrl, Origin, or Referer
