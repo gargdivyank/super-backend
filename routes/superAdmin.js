@@ -11,6 +11,16 @@ const asyncHandler = require('../utils/asyncHandler');
 const { parseLeadCSV } = require('../utils/csvParser');
 const { getLeadAnalyticsData, getEmptyAnalyticsData } = require('../utils/leadAnalytics');
 const { PERMISSIONS, normalizePermissions, resolveUserPermissions } = require('../constants/permissions');
+const {
+  applyLeadSearchFilter,
+  findPaginatedLeads,
+  findLeadsForExport,
+} = require('../repositories/leadRepository');
+const {
+  findPaginatedLandingPages,
+  stripTrackingKeyFromUrl,
+} = require('../repositories/landingPageRepository');
+const { findPaginatedSubAdmins } = require('../repositories/subAdminRepository');
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }); // 5MB
@@ -30,51 +40,22 @@ router.use(authorize('super_admin'));
 // @route   GET /api/super-admin/landing-pages
 // @access  Private (Super Admin only)
 router.get('/landing-pages', authorizePermissions(PERMISSIONS.LANDING_PAGES_VIEW), asyncHandler(async (req, res) => {
-  const { status, search, page = 1, limit = 10 } = req.query;
+  const { status, search, sort = 'newest', page = 1, limit = 10 } = req.query;
 
-  let query = {};
-  if (status) {
-    query.status = status;
-  }
-
-  if (search) {
-    query.name = { $regex: search, $options: 'i' };
-  }
-
-  const pageNum = parseInt(page, 10);
-  const limitNum = parseInt(limit, 10);
-  const startIndex = (pageNum - 1) * limitNum;
-
-  const total = await LandingPage.countDocuments(query);
-  const landingPages = await LandingPage.find(query)
-    .populate('createdBy', 'name email')
-    .sort({ createdAt: -1 })
-    .skip(startIndex)
-    .limit(limitNum);
-
-  // Pagination result
-  const pagination = {};
-  const endIndex = startIndex + limitNum;
-
-  if (endIndex < total) {
-    pagination.next = {
-      page: pageNum + 1,
-      limit: limitNum
-    };
-  }
-
-  if (startIndex > 0) {
-    pagination.prev = {
-      page: pageNum - 1,
-      limit: limitNum
-    };
-  }
+  const { landingPages, total, pagination, summary } = await findPaginatedLandingPages({
+    status,
+    search,
+    sort,
+    page,
+    limit,
+  });
 
   res.status(200).json({
     success: true,
     count: landingPages.length,
     pagination,
     total,
+    summary,
     data: landingPages
   });
 }));
@@ -192,6 +173,10 @@ router.put('/landing-pages/:id', authorizePermissions(PERMISSIONS.LANDING_PAGES_
     status
   };
 
+  if (url) {
+    fieldsToUpdate.originalUrl = stripTrackingKeyFromUrl(url);
+  }
+
   // Remove undefined fields
   Object.keys(fieldsToUpdate).forEach(key => 
     fieldsToUpdate[key] === undefined && delete fieldsToUpdate[key]
@@ -252,72 +237,24 @@ router.delete('/landing-pages/:id', authorizePermissions(PERMISSIONS.LANDING_PAG
 // @route   GET /api/super-admin/sub-admins
 // @access  Private (Super Admin only)
 router.get('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_VIEW), asyncHandler(async (req, res) => {
-  const { status, search, page = 1, limit = 10 } = req.query;
+  const { status, company, landingPage, search, page = 1, limit = 10 } = req.query;
 
-  let query = { role: 'sub_admin' };
-  if (status) {
-    query.status = status;
-  }
-
-  if (search) {
-    query.$or = [
-      { name: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } },
-      { companyName: { $regex: search, $options: 'i' } }
-    ];
-  }
-
-  const pageNum = parseInt(page, 10);
-  const limitNum = parseInt(limit, 10);
-  const startIndex = (pageNum - 1) * limitNum;
-
-  const total = await User.countDocuments(query);
-  const subAdmins = await User.find(query)
-    .select('-password')
-    .populate('approvedBy', 'name email')
-    .sort({ createdAt: -1 })
-    .skip(startIndex)
-    .limit(limitNum);
-
-  // Get access information for each sub admin
-  const subAdminsWithAccess = await Promise.all(
-    subAdmins.map(async (subAdmin) => {
-      const access = await AdminAccess.find({ 
-        subAdmin: subAdmin._id,
-        status: 'active'
-      }).populate('landingPage', 'name url');
-
-      return {
-        ...subAdmin.toObject(),
-        access
-      };
-    })
-  );
-
-  // Pagination result
-  const pagination = {};
-  const endIndex = startIndex + limitNum;
-
-  if (endIndex < total) {
-    pagination.next = {
-      page: pageNum + 1,
-      limit: limitNum
-    };
-  }
-
-  if (startIndex > 0) {
-    pagination.prev = {
-      page: pageNum - 1,
-      limit: limitNum
-    };
-  }
+  const { subAdmins, total, pagination, summary } = await findPaginatedSubAdmins({
+    status,
+    company,
+    landingPage,
+    search,
+    page,
+    limit,
+  });
 
   res.status(200).json({
     success: true,
-    count: subAdminsWithAccess.length,
+    count: subAdmins.length,
     pagination,
     total,
-    data: subAdminsWithAccess
+    summary,
+    data: subAdmins
   });
 }));
 
@@ -329,7 +266,7 @@ router.post('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE), 
   body('email').isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters'),
   body('companyName').trim().isLength({ min: 2 }).withMessage('Company name must be at least 2 characters'),
-  body('landingPageId').optional().isMongoId().withMessage('Please provide valid landing page ID')
+  body('landingPageId').optional({ values: 'falsy' }).isMongoId().withMessage('Please provide valid landing page ID')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -415,7 +352,7 @@ router.put('/sub-admins/:id', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE
   body('name').optional().trim().isLength({ min: 2 }).withMessage('Name must be at least 2 characters'),
   body('companyName').optional().trim().isLength({ min: 2 }).withMessage('Company name must be at least 2 characters'),
   body('status').optional().isIn(['pending', 'approved', 'rejected']).withMessage('Invalid status'),
-  body('landingPageId').optional().isMongoId().withMessage('Please provide valid landing page ID')
+  body('landingPageId').optional({ values: 'falsy' }).isMongoId().withMessage('Please provide valid landing page ID')
 ], asyncHandler(async (req, res) => {
   if (!req.params.id || req.params.id === 'undefined') {
     return res.status(400).json({
@@ -570,6 +507,8 @@ router.get('/leads', authorizePermissions(PERMISSIONS.LEADS_VIEW), asyncHandler(
     search, 
     startDate, 
     endDate, 
+    sortBy = 'createdAt',
+    sortOrder = 'desc',
     page = 1, 
     limit = 10 
   } = req.query;
@@ -634,49 +573,23 @@ query.landingPage = { $in: activeLandingPageIds };
     }
   }
 
-  // Search by name or email if provided
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } }
-    ];
-  }
+  // Search by name, full name, email, phone, or company if provided
+  applyLeadSearchFilter(query, search);
 
-  const pageNum = parseInt(page, 10);
-  const limitNum = parseInt(limit, 10);
-  const startIndex = (pageNum - 1) * limitNum;
-
-  const total = await Lead.countDocuments(query);
-  const leads = await Lead.find(query)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 })
-    .skip(startIndex)
-    .limit(limitNum);
-
-  // Pagination result
-  const pagination = {};
-  const endIndex = startIndex + limitNum;
-
-  if (endIndex < total) {
-    pagination.next = {
-      page: pageNum + 1,
-      limit: limitNum
-    };
-  }
-
-  if (startIndex > 0) {
-    pagination.prev = {
-      page: pageNum - 1,
-      limit: limitNum
-    };
-  }
+  const { leads, total, pagination, summary } = await findPaginatedLeads(query, {
+    page,
+    limit,
+    sortBy,
+    sortOrder,
+    summaryBaseQuery: { landingPage: { $in: activeLandingPageIds } },
+  });
 
   res.status(200).json({
     success: true,
     count: leads.length,
     pagination,
     total,
+    summary,
     data: leads
   });
 }));
@@ -859,22 +772,14 @@ query.landingPage = landingPage;
 query.landingPage = { $in: activeLandingPageIds };
 }
 
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } }
-    ];
-  }
+  applyLeadSearchFilter(query, search);
   if (startDate || endDate) {
     query.createdAt = {};
     if (startDate) query.createdAt.$gte = new Date(startDate);
     if (endDate) query.createdAt.$lte = new Date(endDate);
   }
 
-  const leads = await Lead.find(query)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 });
+  const leads = await findLeadsForExport(query);
 
   // Format data for export
   const exportData = leads.map(lead => ({

@@ -5,11 +5,18 @@ const User = require('../models/User');
 const Lead = require('../models/Lead');
 const AdminAccess = require('../models/AdminAccess');
 const LandingPage = require('../models/LandingPage');
+const AccessRequest = require('../models/AccessRequest');
 const { protect, authorize, checkApproval, authorizePermissions } = require('../middleware/auth');
 const asyncHandler = require('../utils/asyncHandler');
 const { parseLeadCSV } = require('../utils/csvParser');
 const { getLeadAnalyticsData, getEmptyAnalyticsData } = require('../utils/leadAnalytics');
 const { PERMISSIONS, normalizePermissions, resolveUserPermissions } = require('../constants/permissions');
+const {
+  applyLeadSearchFilter,
+  findPaginatedLeads,
+  findLeadsForExport,
+} = require('../repositories/leadRepository');
+const { findManagedSubAdminsForUser } = require('../repositories/subAdminRepository');
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }); // 5MB
@@ -54,73 +61,20 @@ async function assertManagedSubAdminOnMyLandingPages(req, targetUserId) {
 // @route   GET /api/sub-admin/sub-admins
 // @access  Private (Sub Admin only)
 router.get('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_VIEW), asyncHandler(async (req, res) => {
-  const accessRecords = await AdminAccess.find({
-    subAdmin: req.user.id,
-    status: 'active'
-  });
+  const { status, company, search, page = 1, limit = 10 } = req.query;
 
-  const landingPageIds = accessRecords.map((r) => r.landingPage);
-  if (landingPageIds.length === 0) {
-    return res.status(200).json({
-      success: true,
-      count: 0,
-      total: 0,
-      pagination: {},
-      data: []
-    });
-  }
-
-  const records = await AdminAccess.find({
-    landingPage: { $in: landingPageIds },
-    status: 'active'
-  }).populate('subAdmin', 'name email companyName phone status role permissions createdAt');
-
-  const deduped = new Map();
-  for (const record of records) {
-    const u = record.subAdmin;
-    if (!u) continue;
-    const id = u._id?.toString();
-    if (!id) continue;
-    if (id === req.user.id.toString()) continue; // hide yourself
-    if (!deduped.has(id)) deduped.set(id, u);
-  }
-
-  let users = Array.from(deduped.values()).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-
-  const { search, page = 1, limit = 10 } = req.query;
-  const searchTrim = typeof search === 'string' ? search.trim() : '';
-
-  if (searchTrim) {
-    const q = searchTrim.toLowerCase();
-    users = users.filter((u) => {
-      const name = (u.name || '').toLowerCase();
-      const email = (u.email || '').toLowerCase();
-      const company = (u.companyName || '').toLowerCase();
-      return name.includes(q) || email.includes(q) || company.includes(q);
-    });
-  }
-
-  const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
-  const total = users.length;
-  const startIndex = (pageNum - 1) * limitNum;
-  const pagedUsers = users.slice(startIndex, startIndex + limitNum);
-
-  const pagination = {};
-  const endIndex = startIndex + limitNum;
-  if (endIndex < total) {
-    pagination.next = { page: pageNum + 1, limit: limitNum };
-  }
-  if (startIndex > 0) {
-    pagination.prev = { page: pageNum - 1, limit: limitNum };
-  }
+  const { users, total, pagination, summary } = await findManagedSubAdminsForUser(
+    req.user.id,
+    { status, company, search, page, limit }
+  );
 
   res.status(200).json({
     success: true,
-    count: pagedUsers.length,
+    count: users.length,
     total,
     pagination,
-    data: pagedUsers
+    summary,
+    data: users
   });
 }));
 
@@ -453,6 +407,8 @@ router.get('/leads', authorizePermissions(PERMISSIONS.LEADS_VIEW), asyncHandler(
     search, 
     startDate, 
     endDate, 
+    sortBy = 'createdAt',
+    sortOrder = 'desc',
     page = 1, 
     limit = 10 
   } = req.query;
@@ -492,49 +448,23 @@ router.get('/leads', authorizePermissions(PERMISSIONS.LEADS_VIEW), asyncHandler(
     }
   }
 
-  // Search by name or email if provided
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } }
-    ];
-  }
+  // Search by name, full name, email, phone, or company if provided
+  applyLeadSearchFilter(query, search);
 
-  const pageNum = parseInt(page, 10);
-  const limitNum = parseInt(limit, 10);
-  const startIndex = (pageNum - 1) * limitNum;
-
-  const total = await Lead.countDocuments(query);
-  const leads = await Lead.find(query)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 })
-    .skip(startIndex)
-    .limit(limitNum);
-
-  // Pagination result
-  const pagination = {};
-  const endIndex = startIndex + limitNum;
-
-  if (endIndex < total) {
-    pagination.next = {
-      page: pageNum + 1,
-      limit: limitNum
-    };
-  }
-
-  if (startIndex > 0) {
-    pagination.prev = {
-      page: pageNum - 1,
-      limit: limitNum
-    };
-  }
+  const { leads, total, pagination, summary } = await findPaginatedLeads(query, {
+    page,
+    limit,
+    sortBy,
+    sortOrder,
+    summaryBaseQuery: { landingPage: { $in: landingPageIds } },
+  });
 
   res.status(200).json({
     success: true,
     count: leads.length,
     pagination,
     total,
+    summary,
     data: leads
   });
 }));
@@ -570,22 +500,14 @@ router.get('/leads/export', authorizePermissions(PERMISSIONS.LEADS_VIEW), asyncH
 
   // Apply same filters as get leads
   if (status) query.status = status;
-  if (search) {
-    query.$or = [
-      { firstName: { $regex: search, $options: 'i' } },
-      { lastName: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } }
-    ];
-  }
+  applyLeadSearchFilter(query, search);
   if (startDate || endDate) {
     query.createdAt = {};
     if (startDate) query.createdAt.$gte = new Date(startDate);
     if (endDate) query.createdAt.$lte = new Date(endDate);
   }
 
-  const leads = await Lead.find(query)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 });
+  const leads = await findLeadsForExport(query);
 
   // Format data for export
   const exportData = leads.map(lead => ({
@@ -915,11 +837,61 @@ router.get('/dashboard-stats', authorizePermissions(PERMISSIONS.DASHBOARD_VIEW),
     { $sort: { _id: 1 } }
   ]);
 
-  // Get recent leads
-  const recentLeads = await Lead.find(leadFilter)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 })
-    .limit(10);
+  // Get recent leads and access requests for sub-admin activities
+  const [recentLeads, recentAccessRequests] = await Promise.all([
+    Lead.find(leadFilter)
+      .populate('landingPage', 'name url')
+      .sort({ createdAt: -1 })
+      .limit(10),
+    AccessRequest.find({ subAdmin: req.user.id })
+      .populate('landingPage', 'name')
+      .sort({ createdAt: -1 })
+      .limit(10)
+  ]);
+
+  const activities = [];
+
+  recentLeads.forEach(lead => {
+    // Lead collected activity
+    activities.push({
+      id: `lead-new-${lead._id}`,
+      type: 'lead_collected',
+      title: `New lead collected`,
+      description: `Lead: ${lead.firstName} ${lead.lastName} (${lead.email})`,
+      time: lead.createdAt,
+      icon: 'FileText',
+      color: 'green'
+    });
+
+    // Lead status update activity (if status is not 'new')
+    if (lead.status !== 'new') {
+      activities.push({
+        id: `lead-status-${lead._id}`,
+        type: 'lead_status',
+        title: `Lead status updated to ${lead.status}`,
+        description: `Lead: ${lead.firstName} ${lead.lastName} marked as ${lead.status}`,
+        time: lead.updatedAt || lead.createdAt,
+        icon: 'TrendingUp',
+        color: 'purple'
+      });
+    }
+  });
+
+  recentAccessRequests.forEach(request => {
+    activities.push({
+      id: `req-${request._id}`,
+      type: 'access_request',
+      title: `Access request ${request.status}`,
+      description: `Requested access to landing page "${request.landingPage?.name || 'Unknown'}"`,
+      time: request.updatedAt || request.createdAt,
+      icon: 'Users',
+      color: request.status === 'approved' ? 'green' : request.status === 'rejected' ? 'red' : 'yellow'
+    });
+  });
+
+  const recentActivities = activities
+    .sort((a, b) => new Date(b.time) - new Date(a.time))
+    .slice(0, 10);
 
   const stats = {
     overview: {
@@ -927,7 +899,8 @@ router.get('/dashboard-stats', authorizePermissions(PERMISSIONS.DASHBOARD_VIEW),
       ...leadStats
     },
     leadsByDate,
-    recentLeads
+    recentLeads,
+    recentActivities
   };
 
   res.status(200).json({

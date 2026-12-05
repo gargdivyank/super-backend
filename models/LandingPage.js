@@ -63,7 +63,8 @@ const landingPageSchema = new mongoose.Schema({
   trackingKey: {
     type: String,
     required: [true, 'Please provide tracking key'],
-    unique: true
+    unique: true,
+    sparse: true
   },
   description: {
     type: String,

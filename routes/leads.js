@@ -6,6 +6,8 @@ const AdminAccess = require('../models/AdminAccess');
 const { protect, authorize, checkApproval } = require('../middleware/auth');
 const asyncHandler = require('../utils/asyncHandler');
 const { scheduleLeadAutoReplies } = require('../utils/leadAutoReply');
+const { applyLeadSearchFilter, findPaginatedLeads } = require('../repositories/leadRepository');
+const { resolveActiveLandingPage } = require('../repositories/landingPageRepository');
 
 const router = express.Router();
 
@@ -17,14 +19,35 @@ const router = express.Router();
 // @route   POST /api/leads
 // @access  Public
 router.post('/', asyncHandler(async (req, res) => {
-  const { trackingKey, source, ...formData } = req.body;
+  const {
+    trackingKey,
+    landingPageId,
+    pageUrl,
+    siteUrl,
+    landingPageUrl,
+    source,
+    ...formData
+  } = req.body || {};
 
-  // Check if landing page exists
-  const landingPage = await LandingPage.findOne({ trackingKey });
-  if (!landingPage || landingPage.status !== 'active') {
+  const { landingPage, reason } = await resolveActiveLandingPage({
+    trackingKey,
+    landingPageId,
+    candidateUrls: [
+      pageUrl,
+      siteUrl,
+      landingPageUrl,
+      req.get('origin'),
+      req.get('referer'),
+    ],
+  });
+
+  if (!landingPage) {
     return res.status(400).json({
       success: false,
-      message: 'Invalid landing page'
+      message:
+        reason === 'inactive'
+          ? 'Landing page is inactive'
+          : 'Invalid or unregistered landing page'
     });
   }
 
@@ -81,7 +104,18 @@ router.post('/', asyncHandler(async (req, res) => {
   }
 
   // Define standard field names that should not be stored in dynamicFields
-  const standardFields = ['firstName', 'lastName', 'email', 'phone', 'landingPageId', 'source'];
+  const standardFields = [
+    'firstName',
+    'lastName',
+    'email',
+    'phone',
+    'landingPageId',
+    'trackingKey',
+    'pageUrl',
+    'siteUrl',
+    'landingPageUrl',
+    'source'
+  ];
   
   // Process dynamic form fields (both configured and unconfigured)
   for (const [fieldName, fieldValue] of Object.entries(formData)) {
@@ -167,44 +201,14 @@ router.get('/', asyncHandler(async (req, res) => {
     }
   }
 
-  // Search by name or email if provided
-  if (req.query.search) {
-    query.$or = [
-      { firstName: { $regex: req.query.search, $options: 'i' } },
-      { lastName: { $regex: req.query.search, $options: 'i' } },
-      { email: { $regex: req.query.search, $options: 'i' } }
-    ];
-  }
+  // Search by name, full name, email, phone, or company if provided
+  applyLeadSearchFilter(query, req.query.search);
 
   // Pagination
-  const page = parseInt(req.query.page, 10) || 1;
-  const limit = parseInt(req.query.limit, 10) || 10;
-  const startIndex = (page - 1) * limit;
-
-  const total = await Lead.countDocuments(query);
-  const leads = await Lead.find(query)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 })
-    .skip(startIndex)
-    .limit(limit);
-
-  // Pagination result
-  const pagination = {};
-  const endIndex = startIndex + limit;
-
-  if (endIndex < total) {
-    pagination.next = {
-      page: page + 1,
-      limit
-    };
-  }
-
-  if (startIndex > 0) {
-    pagination.prev = {
-      page: page - 1,
-      limit
-    };
-  }
+  const { leads, total, pagination } = await findPaginatedLeads(query, {
+    page: req.query.page,
+    limit: req.query.limit,
+  });
 
   res.status(200).json({
     success: true,

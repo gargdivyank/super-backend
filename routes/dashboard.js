@@ -40,14 +40,20 @@ router.get('/super-admin', [
     totalLeads,
     pendingAccessRequests,
     approvedAccessRequests,
-    rejectedAccessRequests
+    rejectedAccessRequests,
+    pendingSubAdmins,
+    approvedSubAdmins,
+    rejectedSubAdmins
   ] = await Promise.all([
     LandingPage.countDocuments(),
     User.countDocuments({ role: 'sub_admin' }),
     Lead.countDocuments(dateFilter),
     AccessRequest.countDocuments({ status: 'pending' }),
     AccessRequest.countDocuments({ status: 'approved' }),
-    AccessRequest.countDocuments({ status: 'rejected' })
+    AccessRequest.countDocuments({ status: 'rejected' }),
+    User.countDocuments({ role: 'sub_admin', status: 'pending' }),
+    User.countDocuments({ role: 'sub_admin', status: 'approved' }),
+    User.countDocuments({ role: 'sub_admin', status: 'rejected' })
   ]);
 
   // Get leads by status
@@ -81,26 +87,83 @@ router.get('/super-admin', [
     { $sort: { _id: 1 } }
   ]);
 
-  // Get recent activity
-  const recentActivity = await Promise.all([
-    // Recent leads
+  // Get recent activity records for aggregation
+  const [
+    recentLeads,
+    recentAccessRequests,
+    recentSubAdmins,
+    recentLandingPages
+  ] = await Promise.all([
     Lead.find(dateFilter)
       .populate('landingPage', 'name')
       .sort({ createdAt: -1 })
-      .limit(5),
-    
-    // Recent access requests
+      .limit(10),
     AccessRequest.find()
       .populate('subAdmin', 'name companyName')
       .populate('landingPage', 'name')
       .sort({ createdAt: -1 })
-      .limit(5),
-    
-    // Recent sub admin registrations
+      .limit(10),
     User.find({ role: 'sub_admin', ...dateFilter })
       .sort({ createdAt: -1 })
-      .limit(5)
+      .limit(10),
+    LandingPage.find(dateFilter)
+      .sort({ createdAt: -1 })
+      .limit(10)
   ]);
+
+  const activities = [];
+
+  recentLeads.forEach(lead => {
+    activities.push({
+      id: `lead-${lead._id}`,
+      type: 'lead',
+      title: `New lead collected`,
+      description: `Lead "${lead.firstName} ${lead.lastName}" collected on "${lead.landingPage?.name || 'Unknown'}"`,
+      time: lead.createdAt,
+      icon: 'FileText',
+      color: 'purple'
+    });
+  });
+
+  recentAccessRequests.forEach(request => {
+    activities.push({
+      id: `req-${request._id}`,
+      type: 'access_request',
+      title: `Access request ${request.status}`,
+      description: `Sub Admin ${request.subAdmin?.name || 'Unknown'} requested access to "${request.landingPage?.name || 'Unknown'}"`,
+      time: request.updatedAt || request.createdAt,
+      icon: 'Clock',
+      color: request.status === 'approved' ? 'green' : request.status === 'rejected' ? 'red' : 'yellow'
+    });
+  });
+
+  recentSubAdmins.forEach(admin => {
+    activities.push({
+      id: `admin-${admin._id}`,
+      type: 'sub_admin',
+      title: `New sub admin registered`,
+      description: `${admin.name} (${admin.companyName}) - Status: ${admin.status}`,
+      time: admin.createdAt,
+      icon: 'Users',
+      color: 'green'
+    });
+  });
+
+  recentLandingPages.forEach(lp => {
+    activities.push({
+      id: `lp-${lp._id}`,
+      type: 'landing_page',
+      title: `New landing page created`,
+      description: `Landing page "${lp.name}" has been created`,
+      time: lp.createdAt,
+      icon: 'Globe',
+      color: 'blue'
+    });
+  });
+
+  const recentActivities = activities
+    .sort((a, b) => new Date(b.time) - new Date(a.time))
+    .slice(0, 10);
 
   const stats = {
     overview: {
@@ -109,18 +172,17 @@ router.get('/super-admin', [
       totalLeads,
       pendingAccessRequests,
       approvedAccessRequests,
-      rejectedAccessRequests
+      rejectedAccessRequests,
+      pendingSubAdmins,
+      approvedSubAdmins,
+      rejectedSubAdmins
     },
     leadsByStatus: leadsByStatus.reduce((acc, item) => {
       acc[item._id || 'new'] = item.count;
       return acc;
     }, {}),
     leadsByDate,
-    recentActivity: {
-      leads: recentActivity[0],
-      accessRequests: recentActivity[1],
-      subAdmins: recentActivity[2]
-    }
+    recentActivities
   };
 
   res.status(200).json({
@@ -228,11 +290,61 @@ router.get('/sub-admin', [
     { $sort: { _id: 1 } }
   ]);
 
-  // Get recent leads
-  const recentLeads = await Lead.find(leadFilter)
-    .populate('landingPage', 'name url')
-    .sort({ createdAt: -1 })
-    .limit(10);
+  // Get recent leads and access requests for sub-admin activities
+  const [recentLeads, recentAccessRequests] = await Promise.all([
+    Lead.find(leadFilter)
+      .populate('landingPage', 'name url')
+      .sort({ createdAt: -1 })
+      .limit(10),
+    AccessRequest.find({ subAdmin: req.user.id })
+      .populate('landingPage', 'name')
+      .sort({ createdAt: -1 })
+      .limit(10)
+  ]);
+
+  const activities = [];
+
+  recentLeads.forEach(lead => {
+    // Lead collected activity
+    activities.push({
+      id: `lead-new-${lead._id}`,
+      type: 'lead_collected',
+      title: `New lead collected`,
+      description: `Lead: ${lead.firstName} ${lead.lastName} (${lead.email})`,
+      time: lead.createdAt,
+      icon: 'FileText',
+      color: 'green'
+    });
+
+    // Lead status update activity (if status is not 'new')
+    if (lead.status !== 'new') {
+      activities.push({
+        id: `lead-status-${lead._id}`,
+        type: 'lead_status',
+        title: `Lead status updated to ${lead.status}`,
+        description: `Lead: ${lead.firstName} ${lead.lastName} marked as ${lead.status}`,
+        time: lead.updatedAt || lead.createdAt,
+        icon: 'TrendingUp',
+        color: 'purple'
+      });
+    }
+  });
+
+  recentAccessRequests.forEach(request => {
+    activities.push({
+      id: `req-${request._id}`,
+      type: 'access_request',
+      title: `Access request ${request.status}`,
+      description: `Requested access to landing page "${request.landingPage?.name || 'Unknown'}"`,
+      time: request.updatedAt || request.createdAt,
+      icon: 'Users',
+      color: request.status === 'approved' ? 'green' : request.status === 'rejected' ? 'red' : 'yellow'
+    });
+  });
+
+  const recentActivities = activities
+    .sort((a, b) => new Date(b.time) - new Date(a.time))
+    .slice(0, 10);
 
   const stats = {
     overview: {
@@ -240,7 +352,8 @@ router.get('/sub-admin', [
       ...leadStats
     },
     leadsByDate,
-    recentLeads
+    recentLeads,
+    recentActivities
   };
 
   res.status(200).json({
