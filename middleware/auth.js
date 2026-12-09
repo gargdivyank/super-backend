@@ -22,7 +22,22 @@ exports.protect = async (req, res, next) => {
     // Verify token
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-    req.user = await User.findById(decoded.id);
+    const user = await User.findById(decoded.id);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authorized to access this route'
+      });
+    }
+
+    if (user.role === 'super_admin' && ['inactive', 'rejected'].includes(user.status)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your Super Admin account has been deactivated'
+      });
+    }
+
+    req.user = user;
     next();
   } catch (err) {
     return res.status(401).json({

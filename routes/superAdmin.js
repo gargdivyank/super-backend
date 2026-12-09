@@ -21,6 +21,16 @@ const {
   stripTrackingKeyFromUrl,
 } = require('../repositories/landingPageRepository');
 const { findPaginatedSubAdmins } = require('../repositories/subAdminRepository');
+const {
+  listSuperAdmins,
+  findSuperAdminById,
+  countActiveSuperAdmins,
+  updateSuperAdminStatus,
+  deleteSuperAdminById,
+  findUserByEmail,
+  createSuperAdmin,
+  sanitizeUser,
+} = require('../repositories/userRepository');
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }); // 5MB
@@ -1045,4 +1055,161 @@ router.get('/analytics', authorizePermissions(PERMISSIONS.ANALYTICS_VIEW), async
   const data = await getLeadAnalyticsData(match, landingPageMeta);
   res.status(200).json({ success: true, data });
 }));
-module.exports = router; 
+
+// @desc    Get all Super Admin accounts
+// @route   GET /api/super-admin/super-admins
+// @access  Private (Super Admin only)
+router.get('/super-admins', asyncHandler(async (req, res) => {
+  const superAdmins = await listSuperAdmins();
+
+  res.status(200).json({
+    success: true,
+    count: superAdmins.length,
+    data: superAdmins,
+  });
+}));
+
+// @desc    Create a new Super Admin account alongside existing ones
+// @route   POST /api/super-admin/super-admins
+// @access  Private (Super Admin only)
+router.post('/super-admins', [
+  body('name').trim().isLength({ min: 2 }).withMessage('Name must be at least 2 characters'),
+  body('email').isEmail().normalizeEmail().withMessage('Please provide a valid email'),
+  body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters'),
+  body('companyName').optional({ checkFalsy: true }).trim().isLength({ min: 2 }).withMessage('Company name must be at least 2 characters'),
+  body('phone').optional({ checkFalsy: true }).trim().isLength({ min: 7 }).withMessage('Please provide a valid phone number'),
+], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array(),
+    });
+  }
+
+  const { name, email, password, companyName, phone } = req.body;
+
+  const existingUser = await findUserByEmail(email);
+  if (existingUser) {
+    return res.status(400).json({
+      success: false,
+      message: 'User already exists with this email',
+    });
+  }
+
+  const newSuperAdmin = await createSuperAdmin({
+    name,
+    email,
+    password,
+    companyName: companyName || req.user.companyName || 'System Administration',
+    phone,
+  });
+
+  res.status(201).json({
+    success: true,
+    message: 'New super admin created successfully',
+    data: sanitizeUser(newSuperAdmin),
+  });
+}));
+
+// @desc    Activate or deactivate another Super Admin account
+// @route   PUT /api/super-admin/super-admins/:id/status
+// @access  Private (Super Admin only)
+router.put('/super-admins/:id/status', [
+  body('status').isIn(['approved', 'inactive']).withMessage('Status must be approved or inactive'),
+], asyncHandler(async (req, res) => {
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Valid Super Admin ID is required',
+    });
+  }
+
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array(),
+    });
+  }
+
+  if (req.params.id.toString() === req.user.id.toString()) {
+    return res.status(400).json({
+      success: false,
+      message: 'You cannot change the active status of your own account',
+    });
+  }
+
+  const target = await findSuperAdminById(req.params.id);
+  if (!target) {
+    return res.status(404).json({
+      success: false,
+      message: 'Super admin not found',
+    });
+  }
+
+  const { status } = req.body;
+  if (status === 'inactive' && !['inactive', 'rejected'].includes(target.status)) {
+    const activeCount = await countActiveSuperAdmins();
+    if (activeCount <= 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot deactivate the last active Super Admin',
+      });
+    }
+  }
+
+  const updated = await updateSuperAdminStatus(req.params.id, status, req.user.id);
+
+  res.status(200).json({
+    success: true,
+    message: status === 'inactive' ? 'Super admin deactivated' : 'Super admin activated',
+    data: sanitizeUser(updated),
+  });
+}));
+
+// @desc    Delete another Super Admin account
+// @route   DELETE /api/super-admin/super-admins/:id
+// @access  Private (Super Admin only)
+router.delete('/super-admins/:id', asyncHandler(async (req, res) => {
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Valid Super Admin ID is required',
+    });
+  }
+
+  if (req.params.id.toString() === req.user.id.toString()) {
+    return res.status(400).json({
+      success: false,
+      message: 'You cannot delete your own account',
+    });
+  }
+
+  const target = await findSuperAdminById(req.params.id);
+  if (!target) {
+    return res.status(404).json({
+      success: false,
+      message: 'Super admin not found',
+    });
+  }
+
+  if (!['inactive', 'rejected'].includes(target.status)) {
+    const activeCount = await countActiveSuperAdmins();
+    if (activeCount <= 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot delete the last active Super Admin',
+      });
+    }
+  }
+
+  await deleteSuperAdminById(req.params.id);
+
+  res.status(200).json({
+    success: true,
+    message: 'Super admin deleted successfully',
+  });
+}));
+
+module.exports = router;

@@ -17,6 +17,11 @@ const {
   findLeadsForExport,
 } = require('../repositories/leadRepository');
 const { findManagedSubAdminsForUser } = require('../repositories/subAdminRepository');
+const {
+  findUserById,
+  updateUserDetailsById,
+  sanitizeUser,
+} = require('../repositories/userRepository');
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }); // 5MB
@@ -87,6 +92,7 @@ router.post('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE), 
   body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters'),
   body('companyName').trim().isLength({ min: 2 }).withMessage('Company name must be at least 2 characters'),
   body('phone').optional().trim().isLength({ min: 7 }).withMessage('Please provide a valid phone number'),
+  body('status').optional().isIn(['pending', 'approved', 'rejected']).withMessage('Invalid status'),
   body('permissions').optional().isArray().withMessage('Permissions must be an array of strings')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
@@ -140,6 +146,10 @@ router.post('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE), 
     : defaultChildPermissions;
   const childPermissions = desiredPermissions.filter((p) => creatorPermissions.has(p));
 
+  const desiredStatus = ['pending', 'approved', 'rejected'].includes(req.body.status)
+    ? req.body.status
+    : 'approved';
+
   const user = await User.create({
     name,
     email,
@@ -147,9 +157,10 @@ router.post('/sub-admins', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE), 
     companyName,
     phone,
     role: 'sub_admin',
-    status: 'approved',
-    approvedBy: req.user.id,
-    approvedAt: Date.now(),
+    status: desiredStatus,
+    ...(desiredStatus !== 'pending'
+      ? { approvedBy: req.user.id, approvedAt: Date.now() }
+      : {}),
     permissions: childPermissions
   });
 
@@ -224,7 +235,13 @@ router.put('/sub-admins/:id', authorizePermissions(PERMISSIONS.SUB_ADMINS_MANAGE
   if (name !== undefined) fieldsToUpdate.name = name;
   if (companyName !== undefined) fieldsToUpdate.companyName = companyName;
   if (phone !== undefined && phone !== '') fieldsToUpdate.phone = phone.trim();
-  if (status !== undefined) fieldsToUpdate.status = status;
+  if (status !== undefined) {
+    fieldsToUpdate.status = status;
+    if (status !== 'pending') {
+      fieldsToUpdate.approvedBy = req.user.id;
+      fieldsToUpdate.approvedAt = Date.now();
+    }
+  }
   if (password) fieldsToUpdate.password = password;
 
   if (email !== undefined && email.trim() !== '') {
@@ -299,11 +316,11 @@ router.delete('/sub-admins/:id', authorizePermissions(PERMISSIONS.SUB_ADMINS_MAN
 // @route   GET /api/sub-admin/profile
 // @access  Private (Sub Admin only)
 router.get('/profile', authorizePermissions(PERMISSIONS.PROFILE_VIEW), asyncHandler(async (req, res) => {
-  const user = await User.findById(req.user.id).select('-password');
+  const user = await findUserById(req.user.id);
 
   res.status(200).json({
     success: true,
-    data: user
+    data: sanitizeUser(user)
   });
 }));
 
@@ -335,15 +352,12 @@ router.put('/profile', authorizePermissions(PERMISSIONS.PROFILE_EDIT), [
     fieldsToUpdate[key] === undefined && delete fieldsToUpdate[key]
   );
 
-  const user = await User.findByIdAndUpdate(req.user.id, fieldsToUpdate, {
-    new: true,
-    runValidators: true
-  }).select('-password');
+  const user = await updateUserDetailsById(req.user.id, fieldsToUpdate);
 
   res.status(200).json({
     success: true,
     message: 'Profile updated successfully',
-    data: user
+    data: sanitizeUser(user)
   });
 }));
 

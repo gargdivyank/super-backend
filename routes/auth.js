@@ -4,6 +4,13 @@ const User = require('../models/User');
 const { protect, authorize } = require('../middleware/auth');
 const asyncHandler = require('../utils/asyncHandler');
 const { resolveUserPermissions } = require('../constants/permissions');
+const {
+  sanitizeUser,
+  findUserById,
+  findUserByIdWithPassword,
+  findUserByEmail,
+  updateUserDetailsById,
+} = require('../repositories/userRepository');
 
 const router = express.Router();
 
@@ -102,11 +109,18 @@ router.post('/login', [
     });
   }
 
-  // Check if user is approved (for sub admins)
+  // Check if user is approved (for sub admins) or active (for super admins)
   if (user.role === 'sub_admin' && user.status !== 'approved') {
     return res.status(403).json({
       success: false,
       message: 'Your account is pending approval or has been rejected'
+    });
+  }
+
+  if (user.role === 'super_admin' && ['inactive', 'rejected'].includes(user.status)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Your Super Admin account has been deactivated'
     });
   }
 
@@ -133,9 +147,8 @@ router.post('/login', [
 // @route   GET /api/auth/me
 // @access  Private
 router.get('/me', protect, asyncHandler(async (req, res) => {
-  const user = await User.findById(req.user.id);
-  const payload = user.toObject();
-  payload.permissions = resolveUserPermissions(user);
+  const user = await findUserById(req.user.id);
+  const payload = sanitizeUser(user);
 
   res.status(200).json({
     success: true,
@@ -168,14 +181,72 @@ router.put('/updatedetails', protect, [
     fieldsToUpdate[key] === undefined && delete fieldsToUpdate[key]
   );
 
-  const user = await User.findByIdAndUpdate(req.user.id, fieldsToUpdate, {
-    new: true,
-    runValidators: true
-  });
+  const user = await updateUserDetailsById(req.user.id, fieldsToUpdate);
 
   res.status(200).json({
     success: true,
-    data: user
+    data: sanitizeUser(user)
+  });
+}));
+
+// @desc    Update email (requires current password verification)
+// @route   PUT /api/auth/updateemail
+// @access  Private
+router.put('/updateemail', protect, [
+  body('currentPassword').notEmpty().withMessage('Please provide current password'),
+  body('newEmail').isEmail().normalizeEmail().withMessage('Please provide a valid email')
+], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array()
+    });
+  }
+
+  const { currentPassword, newEmail } = req.body;
+  const user = await findUserByIdWithPassword(req.user.id);
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      message: 'User not found'
+    });
+  }
+
+  if (!(await user.matchPassword(currentPassword))) {
+    return res.status(401).json({
+      success: false,
+      message: 'Current password is incorrect'
+    });
+  }
+
+  if (user.email === newEmail) {
+    return res.status(400).json({
+      success: false,
+      message: 'New email must be different from your current email'
+    });
+  }
+
+  const existingUser = await findUserByEmail(newEmail);
+  if (existingUser) {
+    return res.status(400).json({
+      success: false,
+      message: 'User already exists with this email'
+    });
+  }
+
+  user.email = newEmail;
+  user.updatedAt = new Date();
+  await user.save();
+
+  const token = user.getSignedJwtToken();
+
+  res.status(200).json({
+    success: true,
+    message: 'Email updated successfully',
+    token,
+    data: sanitizeUser(user)
   });
 }));
 
@@ -183,7 +254,7 @@ router.put('/updatedetails', protect, [
 // @route   PUT /api/auth/updatepassword
 // @access  Private
 router.put('/updatepassword', protect, [
-  body('currentPassword').exists().withMessage('Please provide current password'),
+  body('currentPassword').notEmpty().withMessage('Please provide current password'),
   body('newPassword').isLength({ min: 6 }).withMessage('New password must be at least 6 characters')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
@@ -194,17 +265,25 @@ router.put('/updatepassword', protect, [
     });
   }
 
-  const user = await User.findById(req.user.id).select('+password');
+  const user = await findUserByIdWithPassword(req.user.id);
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      message: 'User not found'
+    });
+  }
 
   // Check current password
   if (!(await user.matchPassword(req.body.currentPassword))) {
     return res.status(401).json({
       success: false,
-      message: 'Password is incorrect'
+      message: 'Current password is incorrect'
     });
   }
 
   user.password = req.body.newPassword;
+  user.updatedAt = new Date();
   await user.save();
 
   const token = user.getSignedJwtToken();
