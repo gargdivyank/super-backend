@@ -1,16 +1,73 @@
+const crypto = require('crypto');
 const express = require('express');
 const { body, validationResult } = require('express-validator');
 const User = require('../models/User');
 const { protect, authorize } = require('../middleware/auth');
 const asyncHandler = require('../utils/asyncHandler');
 const { resolveUserPermissions } = require('../constants/permissions');
+const { sendPasswordResetEmail, sendPasswordChangedEmail } = require('../utils/email');
 const {
+  hashResetToken,
+  isUserEligibleForPasswordReset,
   sanitizeUser,
   findUserById,
   findUserByIdWithPassword,
   findUserByEmail,
   updateUserDetailsById,
+  findUserForPasswordReset,
+  savePasswordResetToken,
+  clearPasswordResetToken,
+  findUserByValidResetToken,
+  completePasswordReset,
 } = require('../repositories/userRepository');
+
+const RESET_TOKEN_TTL_MINUTES = 15;
+const RESET_COOLDOWN_MS = 60 * 1000;
+const RESET_WINDOW_MS = 60 * 60 * 1000;
+const RESET_MAX_PER_HOUR = 5;
+const STRONG_PASSWORD_REGEX = /^(?=.*[A-Z])(?=.*\d).{8,}$/;
+const RESET_SENT_MESSAGE = 'Password reset link has been sent to your email address.';
+
+function resolveFrontendBaseUrl() {
+  const configured = process.env.FRONTEND_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  // return isProd ? 'https://super-frontend-ivory.vercel.app' : 'http://localhost:3000';
+  return isProd ? process.env.FRONTEND_PRODUCTION_URL : process.env.FRONTEND_LOCAL_URL;
+}
+
+function createIpRateLimiter({ windowMs, max }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    if (hits.size > 500) {
+      for (const [k, v] of hits.entries()) {
+        if (v.resetAt <= now) hits.delete(k);
+      }
+    }
+    const forwarded = req.headers['x-forwarded-for'];
+    const ip =
+      (typeof forwarded === 'string' && forwarded.split(',')[0].trim()) ||
+      req.ip ||
+      'unknown';
+    const entry = hits.get(ip);
+    if (!entry || entry.resetAt <= now) {
+      hits.set(ip, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    if (entry.count >= max) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many requests. Please wait a few minutes and try again.',
+      });
+    }
+    entry.count += 1;
+    next();
+  };
+}
+
+const forgotPasswordIpLimiter = createIpRateLimiter({ windowMs: 15 * 60 * 1000, max: 20 });
+const resetPasswordIpLimiter = createIpRateLimiter({ windowMs: 15 * 60 * 1000, max: 30 });
 
 const router = express.Router();
 
@@ -283,6 +340,8 @@ router.put('/updatepassword', protect, [
   }
 
   user.password = req.body.newPassword;
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
+  user.passwordChangedAt = new Date();
   user.updatedAt = new Date();
   await user.save();
 
@@ -295,4 +354,178 @@ router.put('/updatepassword', protect, [
   });
 }));
 
-module.exports = router; 
+// @desc    Request password reset link (Super Admin, Sub Admin, Users - approved only)
+// @route   POST /api/auth/forgot-password
+// @access  Public
+router.post('/forgot-password', forgotPasswordIpLimiter, [
+  body('email').isEmail().normalizeEmail().withMessage('Please provide a valid email')
+], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array()
+    });
+  }
+
+  const { email } = req.body;
+  const user = await findUserForPasswordReset(email);
+
+  if (!user) {
+    return res.status(404).json({
+      success: false,
+      code: 'EMAIL_NOT_FOUND',
+      message: 'This email is not registered in our system. Kindly register or check the email address.'
+    });
+  }
+
+  if (!isUserEligibleForPasswordReset(user)) {
+    const isPending = user.role === 'sub_admin' && user.status === 'pending';
+    return res.status(403).json({
+      success: false,
+      code: 'ACCOUNT_NOT_ELIGIBLE',
+      message: isPending
+        ? 'Your account is still pending approval. Only approved users can reset their password.'
+        : 'Your account is inactive or rejected. Please contact your system administrator.'
+    });
+  }
+
+  const now = new Date();
+  const nowMs = now.getTime();
+  const lastRequestedMs = user.resetLastRequestedAt
+    ? new Date(user.resetLastRequestedAt).getTime()
+    : 0;
+
+  if (lastRequestedMs && nowMs - lastRequestedMs < RESET_COOLDOWN_MS) {
+    const retryAfterSeconds = Math.ceil((RESET_COOLDOWN_MS - (nowMs - lastRequestedMs)) / 1000);
+    return res.status(429).json({
+      success: false,
+      retryAfterSeconds,
+      message: `Please wait ${retryAfterSeconds} seconds before requesting another reset link.`
+    });
+  }
+
+  const windowStartMs = user.resetRequestWindowStart
+    ? new Date(user.resetRequestWindowStart).getTime()
+    : 0;
+  const inSameWindow = windowStartMs && nowMs - windowStartMs < RESET_WINDOW_MS;
+  const currentCount = inSameWindow ? (user.resetRequestCount || 0) : 0;
+
+  if (currentCount >= RESET_MAX_PER_HOUR) {
+    return res.status(429).json({
+      success: false,
+      message: 'Too many password reset requests for this account. Please try again later.'
+    });
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashResetToken(rawToken);
+  const expiresAt = new Date(nowMs + RESET_TOKEN_TTL_MINUTES * 60 * 1000);
+  const windowStart = inSameWindow ? user.resetRequestWindowStart : now;
+
+  await savePasswordResetToken(user, {
+    tokenHash,
+    expiresAt,
+    now,
+    windowStart,
+    count: currentCount + 1,
+  });
+
+  const resetUrl = `${resolveFrontendBaseUrl()}/reset-password?token=${rawToken}`;
+
+  try {
+    await sendPasswordResetEmail({
+      to: user.email,
+      name: user.name,
+      resetUrl,
+      expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
+    });
+  } catch (err) {
+    console.error('Failed to dispatch password reset email:', err.message || err);
+    await clearPasswordResetToken(user).catch(() => {});
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to send reset email right now. Please try again later.'
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: RESET_SENT_MESSAGE
+  });
+}));
+
+// @desc    Validate password reset token before rendering form
+// @route   GET /api/auth/reset-password/validate
+// @access  Public
+router.get('/reset-password/validate', resetPasswordIpLimiter, asyncHandler(async (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    return res.status(400).json({
+      success: false,
+      valid: false,
+      message: 'Invalid or expired password reset link'
+    });
+  }
+
+  const user = await findUserByValidResetToken(hashResetToken(token));
+  if (!user || !isUserEligibleForPasswordReset(user)) {
+    return res.status(400).json({
+      success: false,
+      valid: false,
+      message: 'Invalid or expired password reset link'
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    valid: true
+  });
+}));
+
+// @desc    Reset password with one-time email token
+// @route   POST /api/auth/reset-password
+// @access  Public
+router.post('/reset-password', resetPasswordIpLimiter, [
+  body('token').trim().notEmpty().withMessage('Reset token is required'),
+  body('newPassword')
+    .matches(STRONG_PASSWORD_REGEX)
+    .withMessage('Password must be at least 8 characters with at least 1 uppercase letter and 1 number')
+], asyncHandler(async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array()
+    });
+  }
+
+  const { token, newPassword } = req.body;
+  if (!/^[a-f0-9]{64}$/i.test(token.trim())) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid or expired password reset link'
+    });
+  }
+
+  const user = await findUserByValidResetToken(hashResetToken(token.trim()));
+  if (!user || !isUserEligibleForPasswordReset(user)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid or expired password reset link'
+    });
+  }
+
+  await completePasswordReset(user, newPassword);
+
+  sendPasswordChangedEmail({ to: user.email, name: user.name }).catch((err) => {
+    console.error('Failed to send password changed alert email:', err.message || err);
+  });
+
+  res.status(200).json({
+    success: true,
+    message: 'Password reset successful. Please sign in with your new password.'
+  });
+}));
+
+module.exports = router;

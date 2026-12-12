@@ -436,10 +436,6 @@ router.post('/:id/test-form', [
     validationErrors.push('First name is required and must be at least 2 characters');
   }
 
-  if (landingPage.includeDefaultFields.lastName && (!formData.lastName || formData.lastName.trim().length < 2)) {
-    validationErrors.push('Last name is required and must be at least 2 characters');
-  }
-
   if (landingPage.includeDefaultFields.email && (!formData.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email))) {
     validationErrors.push('Valid email is required');
   }

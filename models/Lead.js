@@ -9,8 +9,8 @@ const leadSchema = new mongoose.Schema({
   },
   lastName: {
     type: String,
-    required: [true, 'Please provide last name'],
-    trim: true
+    trim: true,
+    default: ''
   },
   email: {
     type: String,

@@ -30,21 +30,30 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Connect DB - handle it gracefully for serverless
-let dbConnected = false;
 const ensureDBConnection = async () => {
-  if (!dbConnected && mongoose.connection.readyState !== 1) {
-    try {
-      await connectDB();
-      dbConnected = mongoose.connection.readyState === 1;
-    } catch (error) {
-      console.error("Database connection error:", error);
-    }
+  if (mongoose.connection.readyState === 1) {
+    return true;
+  }
+  try {
+    await connectDB();
+    return mongoose.connection.readyState === 1;
+  } catch (error) {
+    return false;
   }
 };
 
-// Middleware to ensure DB connection before handling requests
+// Middleware to ensure DB connection before handling API data routes
 app.use(async (req, res, next) => {
-  await ensureDBConnection();
+  if (req.path === "/" || req.path === "/api/health") {
+    return next();
+  }
+  const connected = await ensureDBConnection();
+  if (!connected) {
+    return res.status(503).json({
+      success: false,
+      message: "Database connection unavailable. Please verify your MongoDB Atlas IP whitelist and network."
+    });
+  }
   next();
 });
 

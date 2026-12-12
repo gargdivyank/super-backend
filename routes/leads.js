@@ -71,13 +71,7 @@ router.post('/', asyncHandler(async (req, res) => {
     leadData.firstName = formData.firstName.trim();
   }
 
-  if (landingPage.includeDefaultFields.lastName) {
-    if (!formData.lastName || formData.lastName.trim().length < 2) {
-      return res.status(400).json({
-        success: false,
-        message: 'Last name is required and must be at least 2 characters'
-      });
-    }
+  if (typeof formData.lastName === 'string' && formData.lastName.trim() !== '') {
     leadData.lastName = formData.lastName.trim();
   }
 
@@ -329,7 +323,7 @@ router.put('/:id/status', [
 // @access  Private
 router.put('/:id', [
   body('firstName').optional().trim().isLength({ min: 2 }).withMessage('First name must be at least 2 characters'),
-  body('lastName').optional().trim().isLength({ min: 2 }).withMessage('Last name must be at least 2 characters'),
+  body('lastName').optional().trim(),
   body('email').optional().isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('phone').optional().trim(),
   body('company').optional().trim(),

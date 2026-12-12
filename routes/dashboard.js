@@ -114,11 +114,12 @@ router.get('/super-admin', [
   const activities = [];
 
   recentLeads.forEach(lead => {
+    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email;
     activities.push({
       id: `lead-${lead._id}`,
       type: 'lead',
       title: `New lead collected`,
-      description: `Lead "${lead.firstName} ${lead.lastName}" collected on "${lead.landingPage?.name || 'Unknown'}"`,
+      description: `Lead "${leadFullName}" collected on "${lead.landingPage?.name || 'Unknown'}"`,
       time: lead.createdAt,
       icon: 'FileText',
       color: 'purple'
@@ -305,12 +306,13 @@ router.get('/sub-admin', [
   const activities = [];
 
   recentLeads.forEach(lead => {
+    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email;
     // Lead collected activity
     activities.push({
       id: `lead-new-${lead._id}`,
       type: 'lead_collected',
       title: `New lead collected`,
-      description: `Lead: ${lead.firstName} ${lead.lastName} (${lead.email})`,
+      description: `Lead: ${leadFullName} (${lead.email})`,
       time: lead.createdAt,
       icon: 'FileText',
       color: 'green'
@@ -322,7 +324,7 @@ router.get('/sub-admin', [
         id: `lead-status-${lead._id}`,
         type: 'lead_status',
         title: `Lead status updated to ${lead.status}`,
-        description: `Lead: ${lead.firstName} ${lead.lastName} marked as ${lead.status}`,
+        description: `Lead: ${leadFullName} marked as ${lead.status}`,
         time: lead.updatedAt || lead.createdAt,
         icon: 'TrendingUp',
         color: 'purple'

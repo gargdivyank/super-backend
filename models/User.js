@@ -59,6 +59,34 @@ const userSchema = new mongoose.Schema({
   approvedAt: {
     type: Date
   },
+  tokenVersion: {
+    type: Number,
+    default: 0
+  },
+  passwordChangedAt: {
+    type: Date
+  },
+  resetPasswordToken: {
+    type: String,
+    select: false
+  },
+  resetPasswordExpire: {
+    type: Date,
+    select: false
+  },
+  resetLastRequestedAt: {
+    type: Date,
+    select: false
+  },
+  resetRequestWindowStart: {
+    type: Date,
+    select: false
+  },
+  resetRequestCount: {
+    type: Number,
+    default: 0,
+    select: false
+  },
   createdAt: {
     type: Date,
     default: Date.now
@@ -96,9 +124,11 @@ userSchema.pre('save', function(next) {
 
 // Sign JWT and return
 userSchema.methods.getSignedJwtToken = function() {
-  return jwt.sign({ id: this._id, role: this.role }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRE
-  });
+  return jwt.sign(
+    { id: this._id, role: this.role, tokenVersion: this.tokenVersion || 0 },
+    process.env.JWT_SECRET,
+    { expiresIn: process.env.JWT_EXPIRE }
+  );
 };
 
 // Match user entered password to hashed password in database

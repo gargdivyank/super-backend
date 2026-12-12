@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const User = require('../models/User');
 const { resolveUserPermissions } = require('../constants/permissions');
 
@@ -5,13 +6,37 @@ function normalizeEmail(email) {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
 }
 
+function hashResetToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+}
+
 /**
- * Formats a Mongoose User document for safe API responses (excluding password).
+ * Only approved sub-admins (including sub-admin users) and active super-admins
+ * may reset forgotten passwords.
+ */
+function isUserEligibleForPasswordReset(user) {
+  if (!user) return false;
+  if (user.role === 'sub_admin') {
+    return user.status === 'approved';
+  }
+  if (user.role === 'super_admin') {
+    return !['inactive', 'rejected'].includes(user.status);
+  }
+  return false;
+}
+
+/**
+ * Formats a Mongoose User document for safe API responses (excluding sensitive fields).
  */
 function sanitizeUser(user) {
   if (!user) return null;
   const raw = typeof user.toObject === 'function' ? user.toObject() : { ...user };
   delete raw.password;
+  delete raw.resetPasswordToken;
+  delete raw.resetPasswordExpire;
+  delete raw.resetLastRequestedAt;
+  delete raw.resetRequestWindowStart;
+  delete raw.resetRequestCount;
   return {
     ...raw,
     id: raw._id,
@@ -96,8 +121,59 @@ async function createSuperAdmin({ name, email, password, companyName, phone }) {
   return User.create(payload);
 }
 
+async function findUserForPasswordReset(email) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return null;
+  return User.findOne({ email: normalized }).select(
+    '+resetLastRequestedAt +resetRequestWindowStart +resetRequestCount'
+  );
+}
+
+async function savePasswordResetToken(
+  user,
+  { tokenHash, expiresAt, now, windowStart, count }
+) {
+  user.resetPasswordToken = tokenHash;
+  user.resetPasswordExpire = expiresAt;
+  user.resetLastRequestedAt = now;
+  user.resetRequestWindowStart = windowStart;
+  user.resetRequestCount = count;
+  user.updatedAt = now;
+  return user.save();
+}
+
+async function clearPasswordResetToken(user) {
+  user.resetPasswordToken = undefined;
+  user.resetPasswordExpire = undefined;
+  user.updatedAt = new Date();
+  return user.save();
+}
+
+async function findUserByValidResetToken(tokenHash) {
+  return User.findOne({
+    resetPasswordToken: tokenHash,
+    resetPasswordExpire: { $gt: new Date() },
+  }).select('+password +resetPasswordToken +resetPasswordExpire');
+}
+
+async function completePasswordReset(user, newPassword) {
+  const now = new Date();
+  user.password = newPassword;
+  user.resetPasswordToken = undefined;
+  user.resetPasswordExpire = undefined;
+  user.resetLastRequestedAt = undefined;
+  user.resetRequestWindowStart = undefined;
+  user.resetRequestCount = 0;
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
+  user.passwordChangedAt = now;
+  user.updatedAt = now;
+  return user.save();
+}
+
 module.exports = {
   normalizeEmail,
+  hashResetToken,
+  isUserEligibleForPasswordReset,
   sanitizeUser,
   findUserById,
   findUserByIdWithPassword,
@@ -109,4 +185,9 @@ module.exports = {
   updateSuperAdminStatus,
   deleteSuperAdminById,
   createSuperAdmin,
+  findUserForPasswordReset,
+  savePasswordResetToken,
+  clearPasswordResetToken,
+  findUserByValidResetToken,
+  completePasswordReset,
 };

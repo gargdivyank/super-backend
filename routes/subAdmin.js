@@ -688,7 +688,7 @@ router.put('/leads/:id/status', authorizePermissions(PERMISSIONS.LEADS_EDIT), [
 // @access  Private (Sub Admin only)
 router.put('/leads/:id', authorizePermissions(PERMISSIONS.LEADS_EDIT), [
   body('firstName').optional().trim().isLength({ min: 2 }).withMessage('First name must be at least 2 characters'),
-  body('lastName').optional().trim().isLength({ min: 2 }).withMessage('Last name must be at least 2 characters'),
+  body('lastName').optional().trim(),
   body('email').optional().isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('phone').optional().trim(),
   body('company').optional().trim(),
@@ -866,12 +866,13 @@ router.get('/dashboard-stats', authorizePermissions(PERMISSIONS.DASHBOARD_VIEW),
   const activities = [];
 
   recentLeads.forEach(lead => {
+    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email;
     // Lead collected activity
     activities.push({
       id: `lead-new-${lead._id}`,
       type: 'lead_collected',
       title: `New lead collected`,
-      description: `Lead: ${lead.firstName} ${lead.lastName} (${lead.email})`,
+      description: `Lead: ${leadFullName} (${lead.email})`,
       time: lead.createdAt,
       icon: 'FileText',
       color: 'green'
@@ -883,7 +884,7 @@ router.get('/dashboard-stats', authorizePermissions(PERMISSIONS.DASHBOARD_VIEW),
         id: `lead-status-${lead._id}`,
         type: 'lead_status',
         title: `Lead status updated to ${lead.status}`,
-        description: `Lead: ${lead.firstName} ${lead.lastName} marked as ${lead.status}`,
+        description: `Lead: ${leadFullName} marked as ${lead.status}`,
         time: lead.updatedAt || lead.createdAt,
         icon: 'TrendingUp',
         color: 'purple'
