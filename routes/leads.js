@@ -75,18 +75,26 @@ router.post('/', asyncHandler(async (req, res) => {
     leadData.lastName = formData.lastName.trim();
   }
 
-  if (landingPage.includeDefaultFields.email) {
-    if (!formData.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email)) {
+  if (typeof formData.email === 'string' && formData.email.trim() !== '') {
+    const trimmedEmail = formData.email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
       return res.status(400).json({
         success: false,
-        message: 'Valid email is required'
+        message: 'Please provide a valid email'
       });
     }
-    leadData.email = formData.email.toLowerCase().trim();
+    leadData.email = trimmedEmail.toLowerCase();
   }
 
-  if (formData.phone) {
+  if (typeof formData.phone === 'string' && formData.phone.trim() !== '') {
     leadData.phone = formData.phone.trim();
+  }
+
+  if (!leadData.email && !leadData.phone) {
+    return res.status(400).json({
+      success: false,
+      message: 'Please provide at least an email address or phone number'
+    });
   }
 
   if (landingPage.includeDefaultFields.company && formData.company) {
@@ -324,7 +332,7 @@ router.put('/:id/status', [
 router.put('/:id', [
   body('firstName').optional().trim().isLength({ min: 2 }).withMessage('First name must be at least 2 characters'),
   body('lastName').optional().trim(),
-  body('email').optional().isEmail().normalizeEmail().withMessage('Please provide a valid email'),
+  body('email').optional({ checkFalsy: true }).isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('phone').optional().trim(),
   body('company').optional().trim(),
   body('message').optional().trim()

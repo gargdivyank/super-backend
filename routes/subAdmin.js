@@ -689,7 +689,7 @@ router.put('/leads/:id/status', authorizePermissions(PERMISSIONS.LEADS_EDIT), [
 router.put('/leads/:id', authorizePermissions(PERMISSIONS.LEADS_EDIT), [
   body('firstName').optional().trim().isLength({ min: 2 }).withMessage('First name must be at least 2 characters'),
   body('lastName').optional().trim(),
-  body('email').optional().isEmail().normalizeEmail().withMessage('Please provide a valid email'),
+  body('email').optional({ checkFalsy: true }).isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('phone').optional().trim(),
   body('company').optional().trim(),
   body('message').optional().trim(),
@@ -866,13 +866,14 @@ router.get('/dashboard-stats', authorizePermissions(PERMISSIONS.DASHBOARD_VIEW),
   const activities = [];
 
   recentLeads.forEach(lead => {
-    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email;
+    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email || lead.phone || 'Lead';
+    const contactTag = lead.email || lead.phone;
     // Lead collected activity
     activities.push({
       id: `lead-new-${lead._id}`,
       type: 'lead_collected',
       title: `New lead collected`,
-      description: `Lead: ${leadFullName} (${lead.email})`,
+      description: contactTag ? `Lead: ${leadFullName} (${contactTag})` : `Lead: ${leadFullName}`,
       time: lead.createdAt,
       icon: 'FileText',
       color: 'green'

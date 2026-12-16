@@ -610,7 +610,7 @@ query.landingPage = { $in: activeLandingPageIds };
 router.put('/leads/:id', authorizePermissions(PERMISSIONS.LEADS_EDIT), [
   body('firstName').optional().trim().isLength({ min: 2 }).withMessage('First name must be at least 2 characters'),
   body('lastName').optional().trim(),
-  body('email').optional().isEmail().normalizeEmail().withMessage('Please provide a valid email'),
+  body('email').optional({ checkFalsy: true }).isEmail().normalizeEmail().withMessage('Please provide a valid email'),
   body('phone').optional().trim(),
   body('company').optional().trim(),
   body('message').optional().trim(),

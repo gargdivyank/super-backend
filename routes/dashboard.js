@@ -306,13 +306,14 @@ router.get('/sub-admin', [
   const activities = [];
 
   recentLeads.forEach(lead => {
-    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email;
+    const leadFullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || lead.email || lead.phone || 'Lead';
+    const contactTag = lead.email || lead.phone;
     // Lead collected activity
     activities.push({
       id: `lead-new-${lead._id}`,
       type: 'lead_collected',
       title: `New lead collected`,
-      description: `Lead: ${leadFullName} (${lead.email})`,
+      description: contactTag ? `Lead: ${leadFullName} (${contactTag})` : `Lead: ${leadFullName}`,
       time: lead.createdAt,
       icon: 'FileText',
       color: 'green'

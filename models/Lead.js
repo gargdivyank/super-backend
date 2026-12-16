@@ -14,8 +14,9 @@ const leadSchema = new mongoose.Schema({
   },
   email: {
     type: String,
-    required: [true, 'Please provide email'],
-    lowercase: true
+    trim: true,
+    lowercase: true,
+    default: ''
   },
   phone: {
     type: String,

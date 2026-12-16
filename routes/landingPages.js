@@ -436,8 +436,15 @@ router.post('/:id/test-form', [
     validationErrors.push('First name is required and must be at least 2 characters');
   }
 
-  if (landingPage.includeDefaultFields.email && (!formData.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email))) {
-    validationErrors.push('Valid email is required');
+  const trimmedEmail = typeof formData.email === 'string' ? formData.email.trim() : '';
+  const trimmedPhone = typeof formData.phone === 'string' ? formData.phone.trim() : '';
+
+  if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+    validationErrors.push('Please provide a valid email');
+  }
+
+  if (!trimmedEmail && !trimmedPhone) {
+    validationErrors.push('Please provide at least an email address or phone number');
   }
 
   // Validate dynamic fields
